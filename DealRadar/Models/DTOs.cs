@@ -16,4 +16,5 @@ public class CreateProductLinkDto
 {
     public string WebsiteName { get; set; } = string.Empty;
     public string ProductUrl { get; set; } = string.Empty;
+    public string? AffiliateUrl { get; set; }
 }

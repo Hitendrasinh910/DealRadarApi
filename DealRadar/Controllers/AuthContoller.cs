@@ -1,5 +1,4 @@
-﻿using System.Text;
-using System.Text.Json;
+﻿using DealRadar.Api.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
 
@@ -10,21 +9,16 @@ namespace DealRadar.Api.Controllers;
 public class AuthController : ControllerBase
 {
     private readonly IMemoryCache _cache;
-    private readonly HttpClient _httpClient;
-    private readonly string _botToken;
-    private readonly string _chatId;
+    private readonly TelegramNotificationService _telegram;
     private readonly string _expectedUsername;
 
     public AuthController(
         IMemoryCache cache,
-        HttpClient httpClient,
+        TelegramNotificationService telegram,
         IConfiguration config)
     {
         _cache = cache;
-        _httpClient = httpClient;
-        _botToken = (config["Telegram:BotToken"] ?? "").Trim();
-        _chatId = (config["Telegram:ChatId"] ?? "").Trim();
-        // Set your Bot Username or Admin Username in appsettings.json
+        _telegram = telegram;
         _expectedUsername = config["Auth:AdminUsername"] ?? "DealRadarBot";
     }
 
@@ -34,7 +28,6 @@ public class AuthController : ControllerBase
         if (string.IsNullOrWhiteSpace(request.Username))
             return BadRequest(new { message = "Username is required." });
 
-        // Clean @ symbol if entered: "@DealRadarBot" -> "DealRadarBot"
         string enteredUsername = request.Username.Trim().TrimStart('@');
         string cleanExpected = _expectedUsername.Trim().TrimStart('@');
 
@@ -50,7 +43,7 @@ public class AuthController : ControllerBase
         string cacheKey = $"OTP_{cleanExpected.ToLowerInvariant()}";
         _cache.Set(cacheKey, otp, TimeSpan.FromMinutes(5));
 
-        // Send OTP via Telegram Bot
+        // Send OTP via Telegram Bot to ALL configured Chat IDs (including 8874381531)
         string telegramMessage = $"""
             🔐 <b>DealRadar Admin Login</b>
 
@@ -59,18 +52,9 @@ public class AuthController : ControllerBase
             ⏰ Valid for 5 minutes. Do not share this with anyone.
             """;
 
-        var url = $"https://api.telegram.org/bot{_botToken}/sendMessage";
-        var payload = new
-        {
-            chat_id = _chatId,
-            text = telegramMessage,
-            parse_mode = "HTML"
-        };
+        bool sent = await _telegram.SendMessageToAllAsync(telegramMessage);
 
-        var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-        var response = await _httpClient.PostAsync(url, content);
-
-        if (!response.IsSuccessStatusCode)
+        if (!sent)
         {
             return StatusCode(500, new { message = "Failed to send OTP to Telegram bot. Check your BotToken/ChatId." });
         }
@@ -96,10 +80,8 @@ public class AuthController : ControllerBase
             return BadRequest(new { message = "Invalid OTP entered." });
         }
 
-        // Remove OTP once successfully verified so it cannot be reused
         _cache.Remove(cacheKey);
 
-        // Return a mock auth token that Angular stores in localStorage
         return Ok(new
         {
             success = true,

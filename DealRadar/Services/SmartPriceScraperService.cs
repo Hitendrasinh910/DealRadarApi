@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Playwright;
@@ -40,7 +41,7 @@ public class SmartPriceScraperService : IAsyncDisposable
                 _playwright = await Playwright.CreateAsync();
                 _browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
                 {
-                    Headless = true, // Set to false while debugging if you want to see the browser window
+                    Headless = true,
                     Args =
                     [
                         "--disable-blink-features=AutomationControlled",
@@ -61,8 +62,6 @@ public class SmartPriceScraperService : IAsyncDisposable
     public async Task<ScrapeResult> FetchPriceAsync(string websiteName, string rawUrl)
     {
         var browser = await GetBrowserAsync();
-        string key = NormalizeWebsiteKey(websiteName, rawUrl);
-        string cleanUrl = CleanTrackingUrl(key, rawUrl);
 
         await using var context = await browser.NewContextAsync(new BrowserNewContextOptions
         {
@@ -90,7 +89,6 @@ public class SmartPriceScraperService : IAsyncDisposable
 
         var page = await context.NewPageAsync();
 
-        // Full stealth script to mask headless browser fingerprint
         await page.AddInitScriptAsync(@"
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             window.chrome = { runtime: {} };
@@ -98,7 +96,6 @@ public class SmartPriceScraperService : IAsyncDisposable
             Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
         ");
 
-        // Block only heavy video/audio/font files; allow images/scripts/XHR so SPAs never break
         await page.RouteAsync("**/*", async route =>
         {
             var type = route.Request.ResourceType;
@@ -108,7 +105,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                 await route.ContinueAsync();
         });
 
-        // Capture background JSON API responses (catches dynamic prices on Croma, Reliance, Swiggy, JioMart, Flipkart)
         var interceptedApiPrices = new ConcurrentBag<decimal>();
         page.Response += async (_, response) =>
         {
@@ -127,22 +123,187 @@ public class SmartPriceScraperService : IAsyncDisposable
                     }
                 }
             }
-            catch { /* Ignore background response read errors */ }
+            catch { }
         };
 
         try
         {
+            // STEP 1: If it's an affiliate/short link (fktr.in, bitli.in, amzn.to, etc.),
+            // unroll all intermediate hops (inr.deals, extp.in, dl.flipkart) first!
+            string resolvedUrl = rawUrl.Trim();
+            if (!IsDirectProductStoreUrl(resolvedUrl))
+            {
+                resolvedUrl = await UnrollAffiliateLinkAsync(page, resolvedUrl);
+                _logger.LogInformation("Unrolled short link {RawUrl} -> {ResolvedUrl}", rawUrl, resolvedUrl);
+            }
+
+            // STEP 2: Detect the real store and clean tracking parameters (just like copying from browser!)
+            string key = NormalizeWebsiteKey(websiteName, resolvedUrl);
+            string cleanUrl = CleanTrackingUrl(key, resolvedUrl);
+
             return await ScrapeUniversalPipelineAsync(page, key, cleanUrl, interceptedApiPrices);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error scraping {Website} ({Url})", websiteName, cleanUrl);
+            _logger.LogError(ex, "Error scraping {Website} ({Url})", websiteName, rawUrl);
             return new ScrapeResult(false, null, 0, 0, null, [], false, ex.Message);
         }
     }
 
     // =========================================================================
-    // MASTER 6-LAYER SCRAPING PIPELINE (WORKS FOR ALL 10 WEBSITES)
+    // AFFILIATE LINK UNROLLER (Handles fktr.in, bitli.in, inr.deals, dl.flipkart)
+    // =========================================================================
+    private async Task<string> UnrollAffiliateLinkAsync(IPage page, string shortUrl)
+    {
+        // 1. Try fast HTTP / HTML meta-refresh extraction first
+        try
+        {
+            using var handler = new HttpClientHandler
+            {
+                AllowAutoRedirect = true,
+                MaxAutomaticRedirections = 15
+            };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+            string currentUrl = shortUrl;
+            for (int hop = 0; hop < 5; hop++)
+            {
+                using var response = await client.GetAsync(currentUrl);
+                var landed = response.RequestMessage?.RequestUri?.ToString() ?? currentUrl;
+
+                // If embedded target URL is inside a query param (e.g., ?url=https%3A%2F%2Fwww.flipkart.com...)
+                var embedded = TryExtractEmbeddedStoreUrl(landed);
+                if (!string.IsNullOrEmpty(embedded))
+                    return embedded;
+
+                if (IsDirectProductStoreUrl(landed))
+                    return landed;
+
+                var html = await response.Content.ReadAsStringAsync();
+
+                // Check if HTML contains an embedded store URL in meta refresh or JS window.location
+                var htmlEmbedded = TryExtractStoreUrlFromHtml(html);
+                if (!string.IsNullOrEmpty(htmlEmbedded))
+                {
+                    if (IsDirectProductStoreUrl(htmlEmbedded))
+                        return htmlEmbedded;
+
+                    currentUrl = htmlEmbedded;
+                    continue;
+                }
+
+                break;
+            }
+        }
+        catch
+        {
+            // Fallback to full Playwright browser navigation below
+        }
+
+        // 2. Fallback: Let Playwright open the short link and wait until it lands on a real store domain!
+        try
+        {
+            await page.GotoAsync(shortUrl, new PageGotoOptions
+            {
+                WaitUntil = WaitUntilState.DOMContentLoaded,
+                Timeout = 25000
+            });
+
+            // Poll every 500ms for up to 12 seconds while JS / Meta-Refresh redirects through inr.deals / extp.in
+            for (int i = 0; i < 24; i++)
+            {
+                var current = page.Url;
+
+                var embedded = TryExtractEmbeddedStoreUrl(current);
+                if (!string.IsNullOrEmpty(embedded))
+                    return embedded;
+
+                if (IsDirectProductStoreUrl(current))
+                    return current;
+
+                // Check if the splash page has a direct link or meta refresh in the DOM
+                var html = await page.ContentAsync();
+                var fromDom = TryExtractStoreUrlFromHtml(html);
+                if (!string.IsNullOrEmpty(fromDom) && IsDirectProductStoreUrl(fromDom))
+                    return fromDom;
+
+                await page.WaitForTimeoutAsync(500);
+            }
+        }
+        catch { }
+
+        return page.Url != "about:blank" ? page.Url : shortUrl;
+    }
+
+    private static bool IsDirectProductStoreUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+
+        var host = uri.Host.ToLowerInvariant();
+
+        // Note: dl.flipkart.com is a redirector, whereas www.flipkart.com is the actual store
+        if (host.StartsWith("dl.flipkart.")) return false;
+
+        return host.Contains("amazon.in") ||
+               host.Contains("amazon.com") ||
+               host.Contains("flipkart.com") ||
+               host.Contains("myntra.com") ||
+               host.Contains("reliancedigital.in") ||
+               host.Contains("croma.com") ||
+               host.Contains("vijaysales.com") ||
+               host.Contains("jiomart.com") ||
+               host.Contains("bigbasket.com") ||
+               host.Contains("swiggy.com") ||
+               host.Contains("tatacliq.com") ||
+               host.Contains("tataneu.com") ||
+               host.Contains("ajio.com");
+    }
+
+    private static string? TryExtractEmbeddedStoreUrl(string url)
+    {
+        // Affiliate trackers like inr.deals, cue, or EarnKaro often pass ?url=https%3A%2F%2Fwww.flipkart.com...
+        var decoded = WebUtility.UrlDecode(url);
+        var match = Regex.Match(
+            decoded,
+            @"https?://(?:www\.)?(?:flipkart\.com|amazon\.in|myntra\.com|ajio\.com|croma\.com|reliancedigital\.in|vijaysales\.com|jiomart\.com)[^\s""'<>]+",
+            RegexOptions.IgnoreCase);
+
+        return match.Success ? match.Value : null;
+    }
+
+    private static string? TryExtractStoreUrlFromHtml(string html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return null;
+
+        // 1. Check if the final store URL is directly present in the redirect page's JS/HTML
+        var directMatch = TryExtractEmbeddedStoreUrl(html);
+        if (!string.IsNullOrEmpty(directMatch))
+            return WebUtility.HtmlDecode(directMatch);
+
+        // 2. Check <meta http-equiv="refresh" content="0;url=...">
+        var metaMatch = Regex.Match(
+            html,
+            @"content=[""'][^""']*url\s*=\s*([^""'\s>]+)",
+            RegexOptions.IgnoreCase);
+        if (metaMatch.Success)
+            return WebUtility.HtmlDecode(metaMatch.Groups[1].Value.Trim('\'', '"'));
+
+        // 3. Check window.location.href / window.location.replace("...")
+        var jsMatch = Regex.Match(
+            html,
+            @"location(?:\.href|\.replace)?\s*(?:=|\()\s*[""'](https?://[^""']+)[""']",
+            RegexOptions.IgnoreCase);
+        if (jsMatch.Success)
+            return WebUtility.HtmlDecode(jsMatch.Groups[1].Value);
+
+        return null;
+    }
+
+    // =========================================================================
+    // MASTER 6-LAYER SCRAPING PIPELINE
     // =========================================================================
     private async Task<ScrapeResult> ScrapeUniversalPipelineAsync(
         IPage page,
@@ -150,40 +311,49 @@ public class SmartPriceScraperService : IAsyncDisposable
         string url,
         ConcurrentBag<decimal> interceptedApiPrices)
     {
-        // 1. Navigate safely
-        try
+        // Navigate to the clean, unrolled product URL (unless already on it)
+        if (page.Url != url)
         {
-            await page.GotoAsync(url, new PageGotoOptions
+            try
             {
-                WaitUntil = WaitUntilState.DOMContentLoaded,
-                Timeout = 30000
-            });
+                await page.GotoAsync(url, new PageGotoOptions
+                {
+                    WaitUntil = WaitUntilState.DOMContentLoaded,
+                    Timeout = 35000
+                });
+            }
+            catch (TimeoutException)
+            {
+                _logger.LogWarning("Navigation timeout on {Store}, attempting extraction from partial DOM.", storeKey);
+            }
         }
-        catch (TimeoutException)
+
+        // Re-verify storeKey from final page.Url
+        string landedStoreKey = NormalizeWebsiteKey(null, page.Url);
+        if (landedStoreKey != "unknown" && !string.IsNullOrEmpty(landedStoreKey))
         {
-            // Even if DOMContentLoaded times out on slow sites, continue and inspect what loaded
-            _logger.LogWarning("Navigation timeout on {Store}, attempting extraction from partial DOM.", storeKey);
+            storeKey = landedStoreKey;
         }
 
         // Wait for React / Next.js / Angular hydration
         int initialWaitMs = storeKey is "swiggyinstamart" or "reliancedigital" or "croma" or "tataneu" ? 3500 : 2500;
         await page.WaitForTimeoutAsync(initialWaitMs);
 
-        // 2. Dismiss Login / Location Popups (Flipkart, Myntra, etc.)
+        // Dismiss Login / Location Popups (Flipkart, Myntra, etc.)
         await DismissPopupsAsync(page);
 
         // Scroll slightly to trigger lazy-rendered price & bank offer widgets
         await page.EvaluateAsync("window.scrollBy(0, 300)");
         await page.WaitForTimeoutAsync(800);
 
-        // 3. Check for Amazon CAPTCHA
+        // Check for Amazon CAPTCHA
         if (storeKey == "amazon" && await page.Locator("input#captchacharacters").CountAsync() > 0)
             return new ScrapeResult(false, null, 0, 0, null, [], false, "Blocked by Amazon CAPTCHA");
 
         var pageTitle = await page.TitleAsync();
         var bodyText = await page.Locator("body").InnerTextAsync();
 
-        // 4. Check Out-of-Stock Status
+        // Check Out-of-Stock Status
         bool isOutOfStock = CheckIfOutOfStock(storeKey, bodyText);
 
         // =====================================================================
@@ -222,7 +392,7 @@ public class SmartPriceScraperService : IAsyncDisposable
             listedPrice = await ExtractFromJsStateAndVisualDomAsync(page);
         }
 
-        // LAYER 5: Visible Body Text Regex Patterns ("Special price ₹12,999", "Deal Price: ₹...", "₹12,999 ₹15,999 18% off")
+        // LAYER 5: Visible Body Text Regex Patterns
         if (listedPrice is null or <= 0)
         {
             listedPrice = ExtractPriceFromBodyTextRegex(bodyText);
@@ -244,7 +414,7 @@ public class SmartPriceScraperService : IAsyncDisposable
                 EffectivePrice: null,
                 CardOffers: [],
                 IsInStock: !isOutOfStock,
-                ErrorMessage: $"Price not found on {storeKey} (Page Title: {pageTitle})");
+                ErrorMessage: $"Price not found on {storeKey} (Page Title: {pageTitle}, Final URL: {page.Url})");
         }
 
         // =====================================================================
@@ -257,7 +427,6 @@ public class SmartPriceScraperService : IAsyncDisposable
             couponDiscount = BankOfferParser.ParseCouponDiscount(couponText, listedPrice.Value);
         }
 
-        // Expand hidden bank offers on Amazon / Flipkart before scanning
         await ExpandBankOfferDrawersAsync(page, storeKey);
 
         var rawBankTexts = await ExtractOfferLinesViaJsAsync(page);
@@ -267,19 +436,16 @@ public class SmartPriceScraperService : IAsyncDisposable
     }
 
     // =========================================================================
-    // STORE SELECTOR MAP (ALL 10 STORES)
+    // STORE SELECTOR MAP (ALL STORES)
     // =========================================================================
     private static string[] GetStoreSelectors(string storeKey) => storeKey switch
     {
         "amazon" =>
         [
-            // Standard Buy Box
             "#corePriceDisplay_desktop_feature_div .priceToPay .a-price-whole",
             "#corePriceDisplay_desktop_feature_div .a-price-whole",
             "#corePrice_feature_div .a-price .a-offscreen",
             "#apex_desktop .a-price .a-offscreen",
-    
-            // Fallback: "See All Buying Options" / Non-standard Seller Box
             "#apex_desktop .a-price-whole",
             "#olpLinkWidget_feature_div .a-color-price",
             "#buybox-see-all-buying-choices .a-color-price",
@@ -292,7 +458,8 @@ public class SmartPriceScraperService : IAsyncDisposable
             "div.Nx9bqj.CxhGGd",
             "div._30jeq3._16Jk6d",
             "div.hl05eU div.Nx9bqj",
-            "div.CEmiEU div.Nx9bqj"
+            "div.CEmiEU div.Nx9bqj",
+            "div.hZ3P6w.bnqy13"
         ],
         "reliancedigital" =>
         [
@@ -307,6 +474,11 @@ public class SmartPriceScraperService : IAsyncDisposable
             ".pdp-price strong",
             "span.pdp-price",
             ".pdp-discount-container .pdp-price"
+        ],
+        "ajio" =>
+        [
+            ".prod-sp",
+            "div.prod-price-section .prod-sp"
         ],
         "bigbasket" =>
         [
@@ -353,13 +525,13 @@ public class SmartPriceScraperService : IAsyncDisposable
         _ => []
     };
 
-    // =========================================================================
-    // URL SANITIZER (STRIPS GOOGLE ADS / GCLID / AFFILIATE PARAMS)
-    // =========================================================================
     private static string CleanTrackingUrl(string storeKey, string rawUrl)
     {
         if (string.IsNullOrWhiteSpace(rawUrl)) return rawUrl;
         rawUrl = rawUrl.Trim();
+
+        if (!IsDirectProductStoreUrl(rawUrl))
+            return rawUrl;
 
         if (storeKey == "amazon")
         {
@@ -373,18 +545,16 @@ public class SmartPriceScraperService : IAsyncDisposable
 
         var basePath = $"{uri.Scheme}://{uri.Host}{uri.AbsolutePath}";
 
-        if (storeKey == "flipkart")
+        if (storeKey == "flipkart" && uri.Host.Contains("flipkart.com", StringComparison.OrdinalIgnoreCase))
         {
-            // Keep ONLY ?pid=XXXX on Flipkart; strip gclid, cmpid, lid, marketplace, etc.
             var pidMatch = Regex.Match(uri.Query, @"[?&](pid=[A-Z0-9]+)", RegexOptions.IgnoreCase);
             return pidMatch.Success ? $"{basePath}?{pidMatch.Groups[1].Value}" : basePath;
         }
 
-        // For Reliance Digital, Croma, Myntra, VijaySales, JioMart, BigBasket, Swiggy, TataNeu:
-        // Strip Google/Facebook ad tracking params if present
         if (uri.Query.Contains("gclid=", StringComparison.OrdinalIgnoreCase) ||
             uri.Query.Contains("utm_", StringComparison.OrdinalIgnoreCase) ||
-            uri.Query.Contains("gad_source=", StringComparison.OrdinalIgnoreCase))
+            uri.Query.Contains("gad_source=", StringComparison.OrdinalIgnoreCase) ||
+            uri.Query.Contains("affid=", StringComparison.OrdinalIgnoreCase))
         {
             return basePath;
         }
@@ -439,7 +609,6 @@ public class SmartPriceScraperService : IAsyncDisposable
     private async Task<decimal?> ExtractFromJsStateAndVisualDomAsync(IPage page)
     {
         var jsPriceStr = await page.EvaluateAsync<string?>(@"() => {
-            // 1. Myntra window.__myx
             try {
                 if (window.__myx && window.__myx.pdpData && window.__myx.pdpData.price) {
                     const p = window.__myx.pdpData.price.discounted || window.__myx.pdpData.price.mrp;
@@ -447,7 +616,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                 }
             } catch {}
 
-            // 2. Flipkart Redux window.__INITIAL_STATE__
             try {
                 if (window.__INITIAL_STATE__) {
                     const s = JSON.stringify(window.__INITIAL_STATE__);
@@ -457,7 +625,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                 }
             } catch {}
 
-            // 3. Next.js #__NEXT_DATA__ (Reliance Digital, BigBasket, Croma, Swiggy, JioMart)
             try {
                 const nextScript = document.querySelector('#__NEXT_DATA__');
                 if (nextScript) {
@@ -467,7 +634,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                 }
             } catch {}
 
-            // 4. Visual DOM Scanner: Find prominent non-strikethrough ₹ price in the upper product area
             const candidates = [];
             const elements = document.querySelectorAll('h1, h2, h3, h4, span, div, strong, b, td, p');
             const rupeeRegex = /^(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d{1,2})?)$/i;
@@ -484,7 +650,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                 const style = window.getComputedStyle(el);
                 const parentStyle = el.parentElement ? window.getComputedStyle(el.parentElement) : null;
 
-                // Ignore crossed-out MRP prices
                 if (style.textDecorationLine.includes('line-through') ||
                     (parentStyle && parentStyle.textDecorationLine.includes('line-through'))) {
                     continue;
@@ -511,7 +676,6 @@ public class SmartPriceScraperService : IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(bodyText)) return null;
 
-        // Pattern A: "Deal Price: ₹12,999" / "Offer Price: ₹12,999" / "Special price ₹12,999" / "MOP: ₹12,999"
         var labeledMatch = Regex.Match(
             bodyText,
             @"(?:Deal\s*Price|Offer\s*Price|Special\s*Price|Effective\s*Price|Selling\s*Price)\s*[:\-]?\s*(?:₹|Rs\.?)\s*([\d,]+(?:\.\d{1,2})?)",
@@ -523,7 +687,6 @@ public class SmartPriceScraperService : IAsyncDisposable
             if (p is > 0) return p;
         }
 
-        // Pattern B: Flipkart/Croma/Reliance pattern -> "₹11,999 ₹17,499 31% off" (SellingPrice followed by MRP and % off)
         var pairMatch = Regex.Match(
             bodyText,
             @"₹\s*([\d,]+)\s+(?:M\.?R\.?P\.?:?\s*)?₹\s*[\d,]+\s+\(?\d{1,2}\s*%\s*(?:off|OFF)\)?");
@@ -635,16 +798,14 @@ public class SmartPriceScraperService : IAsyncDisposable
     }
 
     private static ScrapeResult BuildFinalResult(
-    decimal listedPrice,
-    decimal couponDiscount,
-    IEnumerable<string> rawOfferTexts,
-    string websiteName)
+        decimal listedPrice,
+        decimal couponDiscount,
+        IEnumerable<string> rawOfferTexts,
+        string websiteName)
     {
-        // Filter out Flipkart Axis on Flipkart and Amazon ICICI on Amazon
         var parsedCards = BankOfferParser.ParseOffers(rawOfferTexts, listedPrice, websiteName);
         decimal maxCardDiscount = parsedCards.FirstOrDefault()?.DiscountAmount ?? 0;
 
-        // Effective Buy Price
         decimal effectivePrice = listedPrice - couponDiscount - maxCardDiscount;
 
         return new ScrapeResult(
@@ -681,18 +842,21 @@ public class SmartPriceScraperService : IAsyncDisposable
 
     public static string NormalizeWebsiteKey(string? websiteName, string url)
     {
-        var combined = $"{websiteName} {url}".ToLowerInvariant();
-        if (combined.Contains("amazon") || combined.Contains("amzn")) return "amazon";
-        if (combined.Contains("flipkart") || combined.Contains("fkrt")) return "flipkart";
-        if (combined.Contains("reliancedigital")) return "reliancedigital";
-        if (combined.Contains("myntra")) return "myntra";
-        if (combined.Contains("bigbasket")) return "bigbasket";
-        if (combined.Contains("swiggy")) return "swiggyinstamart";
-        if (combined.Contains("croma")) return "croma";
-        if (combined.Contains("vijaysales")) return "vijaysales";
-        if (combined.Contains("jiomart")) return "jiomart";
-        if (combined.Contains("tataneu") || combined.Contains("tatacliq") || combined.Contains("tata")) return "tataneu";
-        return (websiteName ?? "unknown").ToLowerInvariant().Replace(" ", "");
+        var urlLower = (url ?? "").ToLowerInvariant();
+        if (urlLower.Contains("amazon.") || urlLower.Contains("amzn.")) return "amazon";
+        if (urlLower.Contains("flipkart.") || urlLower.Contains("fkrt.") || urlLower.Contains("fktr.")) return "flipkart";
+        if (urlLower.Contains("reliancedigital.")) return "reliancedigital";
+        if (urlLower.Contains("myntra.") || urlLower.Contains("myntr.")) return "myntra";
+        if (urlLower.Contains("ajio.") || urlLower.Contains("ajiio.")) return "ajio";
+        if (urlLower.Contains("bigbasket.")) return "bigbasket";
+        if (urlLower.Contains("swiggy.")) return "swiggyinstamart";
+        if (urlLower.Contains("croma.")) return "croma";
+        if (urlLower.Contains("vijaysales.")) return "vijaysales";
+        if (urlLower.Contains("jiomart.")) return "jiomart";
+        if (urlLower.Contains("tataneu.") || urlLower.Contains("tatacliq.")) return "tataneu";
+
+        var nameLower = (websiteName ?? "unknown").ToLowerInvariant().Replace(" ", "");
+        return nameLower;
     }
 
     public async ValueTask DisposeAsync()

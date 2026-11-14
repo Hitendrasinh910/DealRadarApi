@@ -82,22 +82,36 @@ public static class BankOfferParser
 
     private static decimal ExtractDiscountAmount(string text, decimal listedPrice)
     {
-        // 1. Percentage with Cap: "10% instant discount up to ₹1,500"
+        // SCENARIO 1: Percentage Discount with a Maximum Cap
+        // Matches: "10% off up to ₹1,500", "5% Instant Discount upto INR 2000"
         var pctMatch = Regex.Match(text, @"(\d+(?:\.\d+)?)\s*%\s*(?:instant\s*)?(?:discount|off|cashback).*?(?:up\s*to|upto|max(?:imum)?)\s*(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)", RegexOptions.IgnoreCase);
         if (pctMatch.Success &&
             decimal.TryParse(pctMatch.Groups[1].Value, out var pct) &&
             decimal.TryParse(pctMatch.Groups[2].Value.Replace(",", ""), out var cap))
         {
-            return Math.Min(Math.Round(listedPrice * (pct / 100m)), Math.Floor(cap));
+            // Calculate the true % discount, but never let it exceed the bank's maximum cap
+            decimal calculatedPctDiscount = Math.Round(listedPrice * (pct / 100m));
+            return Math.Min(calculatedPctDiscount, Math.Floor(cap));
         }
 
-        // 2. Flat Rupee: "₹1,500 Off", "Flat ₹2000 Discount", "Save ₹1250"
-        var flatMatch = Regex.Match(text, @"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)\s*(?:Instant\s*)?(?:Off|Discount|Cashback|Savings)", RegexOptions.IgnoreCase);
-        if (flatMatch.Success && decimal.TryParse(flatMatch.Groups[1].Value.Replace(",", ""), out var amt1))
+        // SCENARIO 2: Pure Percentage (Rare, usually reserved for coupons)
+        // Matches: "10% instant discount" (without a cap)
+        var purePctMatch = Regex.Match(text, @"^(\d+(?:\.\d+)?)\s*%\s*(?:instant\s*)?(?:discount|off|cashback)$", RegexOptions.IgnoreCase);
+        if (purePctMatch.Success && decimal.TryParse(purePctMatch.Groups[1].Value, out var purePct))
+        {
+            return Math.Round(listedPrice * (purePct / 100m));
+        }
+
+        // SCENARIO 3: Flat Amount BEFORE "Off"
+        // Matches: "₹4,000 Off On HDFC", "Upto ₹4,000.00 discount on Credit Cards"
+        var beforeMatch = Regex.Match(text, @"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)\s*(?:Instant\s*)?(?:Off|Discount|Cashback|Savings)", RegexOptions.IgnoreCase);
+        if (beforeMatch.Success && decimal.TryParse(beforeMatch.Groups[1].Value.Replace(",", ""), out var amt1))
         {
             return Math.Floor(amt1);
         }
 
+        // SCENARIO 4: Flat Amount AFTER "Off/Discount"
+        // Matches: "Instant Discount of ₹1,500", "Get Flat ₹2000 on SBI"
         var afterMatch = Regex.Match(text, @"(?:Instant\s*Discount|Discount|Flat|Up\s*to|Upto|Save|Extra)\s*(?:of\s*)?(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)", RegexOptions.IgnoreCase);
         if (afterMatch.Success && decimal.TryParse(afterMatch.Groups[1].Value.Replace(",", ""), out var amt2))
         {

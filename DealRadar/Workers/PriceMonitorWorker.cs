@@ -1,4 +1,4 @@
-﻿using DealRadar.Api.Data;
+using DealRadar.Api.Data;
 using DealRadar.Api.Models;
 using DealRadar.Api.Services;
 using Microsoft.EntityFrameworkCore;
@@ -66,7 +66,7 @@ public class PriceMonitorWorker : BackgroundService
                 try
                 {
                     var result = await _scraper.FetchPriceAsync(link.WebsiteName, link.ProductUrl);
-                    link.LastCheckedAt = DateTime.UtcNow;
+                    link.LastCheckedAt = DateTime.Now;
                     link.IsInStock = result.IsInStock;
 
                     if (result.IsSuccess && result.IsInStock && result.EffectivePrice.HasValue && link.MasterProduct != null)
@@ -89,24 +89,32 @@ public class PriceMonitorWorker : BackgroundService
                         {
                             ProductLinkId = link.Id,
                             Price = effectivePrice,
-                            RecordedAt = DateTime.UtcNow
+                            RecordedAt = DateTime.Now
                         });
 
                         if (margin.ShouldTriggerAlert)
                         {
-                            bool isNewDrop = true; //!link.LastAlertedPrice.HasValue || effectivePrice < link.LastAlertedPrice.Value;
-                            if (isNewDrop)
+                            // CONDITION 1: Has the price dropped even lower than our last alert?
+                            bool isNewDrop = !link.LastAlertedPrice.HasValue || effectivePrice < link.LastAlertedPrice.Value;
+
+                            // CONDITION 2: Has it been 1 hour (60 minutes) since we last sent this exact deal?
+                            bool isOneHourPassed = !link.LastAlertedAt.HasValue || DateTime.UtcNow >= link.LastAlertedAt.Value.AddHours(1);
+
+                            if (isNewDrop || isOneHourPassed)
                             {
                                 bool sent = await telegram.SendDealAlertAsync(link.MasterProduct, link, result, margin);
                                 if (sent)
                                 {
                                     link.LastAlertedPrice = effectivePrice;
+                                    link.LastAlertedAt = DateTime.UtcNow; // Reset the 1-hour timer
                                 }
                             }
                         }
                         else
                         {
+                            // If the price goes above target, reset both so it triggers instantly next time it drops
                             link.LastAlertedPrice = null;
+                            link.LastAlertedAt = null;
                         }
                     }
 

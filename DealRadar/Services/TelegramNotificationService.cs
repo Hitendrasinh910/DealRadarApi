@@ -64,6 +64,11 @@ public class TelegramNotificationService
             ? string.Join("\n", result.CardOffers.Take(3).Select(c => $"   • {c.BankName}: -₹{c.DiscountAmount:N0}{(c.IsEmiOnly ? " (EMI)" : "")}"))
             : "   • None detected";
 
+        // Use Affiliate Link if provided, otherwise fallback to the raw scraping link
+        string targetBuyUrl = !string.IsNullOrWhiteSpace(link.AffiliateUrl)
+            ? link.AffiliateUrl
+            : link.ProductUrl;
+
         var message = $"""
         {margin.DealTag}
 
@@ -81,9 +86,9 @@ public class TelegramNotificationService
         🎯 <b>Target Price:</b> ₹{product.TargetPrice:N0}
         📈 <b>Margin:</b> ₹{margin.MarginAmount:N0} ({margin.MarginPercentage:0.##}%)
 
-        ⏰ <b>Checked At:</b> {DateTime.UtcNow.AddHours(5.5):dd MMM hh:mm tt}
+        ⏰ <b>Checked At:</b> {DateTime.Now:dd MMM yyyy, hh:mm tt}
 
-        🛒 <a href="{link.ProductUrl}"><b>Click Here to Buy Now</b></a>
+        🛒 <a href="{targetBuyUrl}"><b>Click Here to Buy Now</b></a>
         """;
 
         return await SendMessageToAllAsync(message);

@@ -49,7 +49,7 @@ if (args.Contains("--cron-scan"))
     var telegram = scope.ServiceProvider.GetRequiredService<TelegramNotificationService>();
     var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
 
-    logger.LogInformation("GitHub Actions Cron Scan started at {Time}", DateTime.UtcNow);
+    logger.LogInformation("GitHub Actions Cron Scan started at {Time}", DateTime.Now);
 
     var activeLinks = await db.ProductLinks
         .Include(l => l.MasterProduct)
@@ -61,7 +61,7 @@ if (args.Contains("--cron-scan"))
         try
         {
             var result = await scraper.FetchPriceAsync(link.WebsiteName, link.ProductUrl);
-            link.LastCheckedAt = DateTime.UtcNow;
+            link.LastCheckedAt = DateTime.Now;
             link.IsInStock = result.IsInStock;
 
             if (result.IsSuccess && result.IsInStock && result.EffectivePrice.HasValue && link.MasterProduct != null)
@@ -83,7 +83,7 @@ if (args.Contains("--cron-scan"))
                 {
                     ProductLinkId = link.Id,
                     Price = effectivePrice,
-                    RecordedAt = DateTime.UtcNow
+                    RecordedAt = DateTime.Now
                 });
 
                 if (margin.ShouldTriggerAlert)
