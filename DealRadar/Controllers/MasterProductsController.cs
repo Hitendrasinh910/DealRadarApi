@@ -143,7 +143,7 @@ public class MasterProductsController : ControllerBase
             var res = await _scraper.FetchPriceAsync(link.WebsiteName, link.ProductUrl);
             bool alertSent = false;
 
-            link.LastCheckedAt = DateTime.Now;
+            link.LastCheckedAt = DateTime.UtcNow;
             link.IsInStock = res.IsInStock;
 
             if (res.IsSuccess && res.IsInStock && res.EffectivePrice.HasValue)
@@ -165,7 +165,7 @@ public class MasterProductsController : ControllerBase
                 {
                     ProductLinkId = link.Id,
                     Price = effectivePrice,
-                    RecordedAt = DateTime.Now
+                    RecordedAt = DateTime.UtcNow
                 });
 
                 if (margin.ShouldTriggerAlert)

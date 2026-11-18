@@ -61,7 +61,7 @@ if (args.Contains("--cron-scan"))
         try
         {
             var result = await scraper.FetchPriceAsync(link.WebsiteName, link.ProductUrl);
-            link.LastCheckedAt = DateTime.Now;
+            link.LastCheckedAt = DateTime.UtcNow;
             link.IsInStock = result.IsInStock;
 
             if (result.IsSuccess && result.IsInStock && result.EffectivePrice.HasValue && link.MasterProduct != null)
@@ -83,26 +83,34 @@ if (args.Contains("--cron-scan"))
                 {
                     ProductLinkId = link.Id,
                     Price = effectivePrice,
-                    RecordedAt = DateTime.Now
+                    RecordedAt = DateTime.UtcNow
                 });
 
                 if (margin.ShouldTriggerAlert)
                 {
+                    // 1-Hour Logic
                     bool isNewDrop = !link.LastAlertedPrice.HasValue || effectivePrice < link.LastAlertedPrice.Value;
-                    if (isNewDrop)
+                    bool isOneHourPassed = !link.LastAlertedAt.HasValue || DateTime.UtcNow >= link.LastAlertedAt.Value.AddHours(1);
+
+                    if (isNewDrop || isOneHourPassed)
                     {
                         bool sent = await telegram.SendDealAlertAsync(link.MasterProduct, link, result, margin);
-                        if (sent) link.LastAlertedPrice = effectivePrice;
+                        if (sent)
+                        {
+                            link.LastAlertedPrice = effectivePrice;
+                            link.LastAlertedAt = DateTime.UtcNow;
+                        }
                     }
                 }
                 else
                 {
                     link.LastAlertedPrice = null;
+                    link.LastAlertedAt = null;
                 }
             }
 
             await db.SaveChangesAsync();
-            await Task.Delay(Random.Shared.Next(2000, 4000));
+            await Task.Delay(Random.Shared.Next(3000, 6000));
         }
         catch (Exception ex)
         {

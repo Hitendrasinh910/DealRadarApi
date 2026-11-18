@@ -40,7 +40,7 @@ public class PriceMonitorWorker : BackgroundService
 
     private async Task RunScanCycleAsync(CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Starting scheduled 10-minute price scan at {Time}", DateTime.Now);
+        _logger.LogInformation("Starting scheduled 10-minute price scan at {Time}", DateTime.UtcNow);
 
         try
         {
@@ -66,7 +66,7 @@ public class PriceMonitorWorker : BackgroundService
                 try
                 {
                     var result = await _scraper.FetchPriceAsync(link.WebsiteName, link.ProductUrl);
-                    link.LastCheckedAt = DateTime.Now;
+                    link.LastCheckedAt = DateTime.UtcNow;
                     link.IsInStock = result.IsInStock;
 
                     if (result.IsSuccess && result.IsInStock && result.EffectivePrice.HasValue && link.MasterProduct != null)
@@ -89,7 +89,7 @@ public class PriceMonitorWorker : BackgroundService
                         {
                             ProductLinkId = link.Id,
                             Price = effectivePrice,
-                            RecordedAt = DateTime.Now
+                            RecordedAt = DateTime.UtcNow
                         });
 
                         if (margin.ShouldTriggerAlert)
@@ -129,7 +129,7 @@ public class PriceMonitorWorker : BackgroundService
                 await Task.Delay(Random.Shared.Next(4000, 8000), cancellationToken);
             }
 
-            _logger.LogInformation("Completed 10-minute price scan at {Time}", DateTime.Now);
+            _logger.LogInformation("Completed 10-minute price scan at {Time}", DateTime.UtcNow);
         }
         catch (Exception ex)
         {
