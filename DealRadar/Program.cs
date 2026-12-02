@@ -43,28 +43,53 @@ var app = builder.Build();
 // =========================================================================
 if (args.Contains("--cron-scan"))
 {
-    using var scope = app.Services.CreateScope();
-    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    var scraper = scope.ServiceProvider.GetRequiredService<SmartPriceScraperService>();
-    var telegram = scope.ServiceProvider.GetRequiredService<TelegramNotificationService>();
-    var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+    var scraper = app.Services.GetRequiredService<SmartPriceScraperService>();
+    var logger = app.Services.GetRequiredService<ILogger<Program>>();
 
-    logger.LogInformation("GitHub Actions Cron Scan started at {Time}", DateTime.Now);
+    // Check if a single MasterProduct ID was requested from the Angular Dashboard
+    int.TryParse(Environment.GetEnvironmentVariable("TARGET_PRODUCT_ID"), out int targetProductId);
 
-    var activeLinks = await db.ProductLinks
-        .Include(l => l.MasterProduct)
-        .Where(l => l.MasterProduct != null && l.MasterProduct.IsActive)
-        .ToListAsync();
+    logger.LogInformation("GitHub Actions Cron Scan started at {Time} (TargetProductId: {TargetId})",
+        DateTime.UtcNow, targetProductId);
 
-    foreach (var link in activeLinks)
+    // 1. Fetch only the active link IDs upfront
+    List<int> activeLinkIds;
+    using (var initScope = app.Services.CreateScope())
+    {
+        var initDb = initScope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var query = initDb.ProductLinks
+            .Where(l => l.MasterProduct != null && l.MasterProduct.IsActive);
+
+        if (targetProductId > 0)
+        {
+            query = query.Where(l => l.MasterProductId == targetProductId);
+        }
+
+        activeLinkIds = await query.Select(l => l.Id).ToListAsync();
+    }
+
+    // 2. Process each link in its own isolated DbContext scope
+    foreach (var linkId in activeLinkIds)
     {
         try
         {
+            using var linkScope = app.Services.CreateScope();
+            var db = linkScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var telegram = linkScope.ServiceProvider.GetRequiredService<TelegramNotificationService>();
+
+            var link = await db.ProductLinks
+                .Include(l => l.MasterProduct)
+                .FirstOrDefaultAsync(l => l.Id == linkId);
+
+            // Skip safely if deleted or deactivated while the scan was running
+            if (link == null || link.MasterProduct == null || !link.MasterProduct.IsActive)
+                continue;
+
             var result = await scraper.FetchPriceAsync(link.WebsiteName, link.ProductUrl);
             link.LastCheckedAt = DateTime.UtcNow;
             link.IsInStock = result.IsInStock;
 
-            if (result.IsSuccess && result.IsInStock && result.EffectivePrice.HasValue && link.MasterProduct != null)
+            if (result.IsSuccess && result.IsInStock && result.EffectivePrice.HasValue)
             {
                 decimal effectivePrice = result.EffectivePrice.Value;
                 var margin = DealMarginCalculator.Evaluate(link.MasterProduct.TargetPrice, effectivePrice);
@@ -108,16 +133,26 @@ if (args.Contains("--cron-scan"))
                     link.LastAlertedAt = null;
                 }
             }
+            else
+            {
+                logger.LogWarning("Scrape failed for Link ID {Id} ({Store} - {Url}): {Error}",
+                    link.Id, link.WebsiteName, link.ProductUrl, result.ErrorMessage ?? "Out of stock");
+            }
 
             await db.SaveChangesAsync();
             await Task.Delay(Random.Shared.Next(3000, 6000));
         }
+        catch (DbUpdateConcurrencyException)
+        {
+            logger.LogWarning("Link ID {Id} was modified or deleted during scan. Skipping.", linkId);
+        }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Error scraping Link ID {Id}", link.Id);
+            logger.LogError(ex, "Error scraping Link ID {Id}", linkId);
         }
     }
 
+    await scraper.DisposeAsync();
     logger.LogInformation("GitHub Actions Cron Scan completed. Exiting cleanly.");
     Environment.Exit(0);
 }
