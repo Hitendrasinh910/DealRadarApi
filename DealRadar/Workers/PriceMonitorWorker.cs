@@ -98,9 +98,11 @@ public class PriceMonitorWorker : BackgroundService
                             bool isNewDrop = !link.LastAlertedPrice.HasValue || effectivePrice < link.LastAlertedPrice.Value;
 
                             // CONDITION 2: Has it been 1 hour (60 minutes) since we last sent this exact deal?
-                            bool isOneHourPassed = !link.LastAlertedAt.HasValue || DateTime.UtcNow >= link.LastAlertedAt.Value.AddHours(1);
+                            //bool isOneHourPassed = !link.LastAlertedAt.HasValue || DateTime.UtcNow >= link.LastAlertedAt.Value.AddHours(1);
+                            bool isThirtyMinutesPassed = !link.LastAlertedAt.HasValue || DateTime.UtcNow >= link.LastAlertedAt.Value.AddMinutes(30);
 
-                            if (isNewDrop || isOneHourPassed)
+
+                            if (isNewDrop || isThirtyMinutesPassed)
                             {
                                 bool sent = await telegram.SendDealAlertAsync(link.MasterProduct, link, result, margin);
                                 if (sent)

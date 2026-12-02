@@ -115,9 +115,10 @@ if (args.Contains("--cron-scan"))
                 {
                     // 1-Hour Logic
                     bool isNewDrop = !link.LastAlertedPrice.HasValue || effectivePrice < link.LastAlertedPrice.Value;
-                    bool isOneHourPassed = !link.LastAlertedAt.HasValue || DateTime.UtcNow >= link.LastAlertedAt.Value.AddHours(1);
+                    //bool isOneHourPassed = !link.LastAlertedAt.HasValue || DateTime.UtcNow >= link.LastAlertedAt.Value.AddHours(1);
+                    bool isThirtyMinutesPassed = !link.LastAlertedAt.HasValue || DateTime.UtcNow >= link.LastAlertedAt.Value.AddMinutes(30);
 
-                    if (isNewDrop || isOneHourPassed)
+                    if (isNewDrop || isThirtyMinutesPassed)
                     {
                         bool sent = await telegram.SendDealAlertAsync(link.MasterProduct, link, result, margin);
                         if (sent)

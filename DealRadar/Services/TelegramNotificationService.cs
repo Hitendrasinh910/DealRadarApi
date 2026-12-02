@@ -71,25 +71,40 @@ public class TelegramNotificationService
 
         var message = $"""
         {margin.DealTag}
-
         📱 <b>Product:</b> {product.ProductName}
-        📂 <b>Category:</b> {product.Category}
         📦 <b>Movement:</b> {movementIcon}
         🏪 <b>Store:</b> {link.WebsiteName}
 
         💰 <b>Listed Price:</b> ₹{result.ListedPrice:N0}
-        🏷️ <b>Coupon:</b> -₹{result.CouponDiscount:N0}
         💳 <b>Best Card Discount:</b> -₹{result.MaxCardDiscount:N0}
         {cardLines}
 
         ✅ <b>Effective Buy Price:</b> ₹{effectivePrice:N0}
-        🎯 <b>Target Price:</b> ₹{product.TargetPrice:N0}
         📈 <b>Margin:</b> ₹{margin.MarginAmount:N0} ({margin.MarginPercentage:0.##}%)
-
-        ⏰ <b>Checked At:</b> {DateTime.Now:dd MMM yyyy, hh:mm tt}
-
         🛒 <a href="{targetBuyUrl}"><b>Click Here to Buy Now</b></a>
         """;
+
+        //var message = $"""
+        //{margin.DealTag}
+
+        //📱 <b>Product:</b> {product.ProductName}
+        //📂 <b>Category:</b> {product.Category}
+        //📦 <b>Movement:</b> {movementIcon}
+        //🏪 <b>Store:</b> {link.WebsiteName}
+
+        //💰 <b>Listed Price:</b> ₹{result.ListedPrice:N0}
+        //🏷️ <b>Coupon:</b> -₹{result.CouponDiscount:N0}
+        //💳 <b>Best Card Discount:</b> -₹{result.MaxCardDiscount:N0}
+        //{cardLines}
+
+        //✅ <b>Effective Buy Price:</b> ₹{effectivePrice:N0}
+        //🎯 <b>Target Price:</b> ₹{product.TargetPrice:N0}
+        //📈 <b>Margin:</b> ₹{margin.MarginAmount:N0} ({margin.MarginPercentage:0.##}%)
+
+        //⏰ <b>Checked At:</b> {DateTime.Now:dd MMM yyyy, hh:mm tt}
+
+        //🛒 <a href="{targetBuyUrl}"><b>Click Here to Buy Now</b></a>
+        //""";
 
         return await SendMessageToAllAsync(message);
     }
