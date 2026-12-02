@@ -520,6 +520,10 @@ public class SmartPriceScraperService : IAsyncDisposable
         if (!IsDirectProductStoreUrl(rawUrl))
             return rawUrl;
 
+        // Keep Myntra URLs untouched (stripping utm_source/shared=true triggers "Site Maintenance")
+        if (storeKey == "myntra")
+            return rawUrl;
+
         if (storeKey == "amazon")
         {
             var asinMatch = Regex.Match(rawUrl, @"/(?:dp|gp/product)/([A-Z0-9]{10})", RegexOptions.IgnoreCase);
