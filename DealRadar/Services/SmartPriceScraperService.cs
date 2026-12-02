@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Playwright;
 
@@ -20,7 +19,8 @@ public class SmartPriceScraperService : IAsyncDisposable
 {
     private readonly ILogger<SmartPriceScraperService> _logger;
     private IPlaywright? _playwright;
-    private IBrowser? _browser;
+    private IBrowser? _chromiumBrowser;
+    private IBrowser? _firefoxBrowser;
     private readonly SemaphoreSlim _browserLock = new(1, 1);
 
     public SmartPriceScraperService(ILogger<SmartPriceScraperService> logger)
@@ -28,30 +28,44 @@ public class SmartPriceScraperService : IAsyncDisposable
         _logger = logger;
     }
 
-    private async Task<IBrowser> GetBrowserAsync()
+    private static bool ShouldUseFirefox(string storeKey) =>
+        storeKey is "myntra" or "ajio" or "croma" or "jiomart" or "reliancedigital" or "tataneu";
+
+    private async Task<IBrowser> GetBrowserForStoreAsync(string storeKey)
     {
-        if (_browser != null && _browser.IsConnected)
-            return _browser;
+        bool useFirefox = ShouldUseFirefox(storeKey);
 
         await _browserLock.WaitAsync();
         try
         {
-            if (_browser == null || !_browser.IsConnected)
+            _playwright ??= await Playwright.CreateAsync();
+
+            if (useFirefox)
             {
-                _playwright = await Playwright.CreateAsync();
-                _browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+                if (_firefoxBrowser == null || !_firefoxBrowser.IsConnected)
+                {
+                    _firefoxBrowser = await _playwright.Firefox.LaunchAsync(new BrowserTypeLaunchOptions
+                    {
+                        Headless = true
+                    });
+                }
+                return _firefoxBrowser;
+            }
+
+            if (_chromiumBrowser == null || !_chromiumBrowser.IsConnected)
+            {
+                _chromiumBrowser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
                 {
                     Headless = true,
                     Args =
                     [
                         "--disable-blink-features=AutomationControlled",
-                        "--disable-features=IsolateOrigins,site-per-process",
                         "--no-sandbox",
                         "--disable-dev-shm-usage"
                     ]
                 });
             }
-            return _browser;
+            return _chromiumBrowser;
         }
         finally
         {
@@ -61,87 +75,95 @@ public class SmartPriceScraperService : IAsyncDisposable
 
     public async Task<ScrapeResult> FetchPriceAsync(string websiteName, string rawUrl)
     {
-        var browser = await GetBrowserAsync();
-
-        await using var context = await browser.NewContextAsync(new BrowserNewContextOptions
-        {
-            UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            Locale = "en-IN",
-            TimezoneId = "Asia/Kolkata",
-            ViewportSize = new ViewportSize { Width = 1440, Height = 900 },
-            Geolocation = new Geolocation { Latitude = 23.0225f, Longitude = 72.5714f },
-            Permissions = ["geolocation"],
-            IgnoreHTTPSErrors = true,
-            ExtraHTTPHeaders = new Dictionary<string, string>
-            {
-                ["Accept-Language"] = "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
-                ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-                ["Sec-Ch-Ua"] = "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-                ["Sec-Ch-Ua-Mobile"] = "?0",
-                ["Sec-Ch-Ua-Platform"] = "\"Windows\"",
-                ["Sec-Fetch-Dest"] = "document",
-                ["Sec-Fetch-Mode"] = "navigate",
-                ["Sec-Fetch-Site"] = "none",
-                ["Sec-Fetch-User"] = "?1",
-                ["Upgrade-Insecure-Requests"] = "1"
-            }
-        });
-
-        var page = await context.NewPageAsync();
-
-        await page.AddInitScriptAsync(@"
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            window.chrome = { runtime: {} };
-            Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en-US', 'en'] });
-            Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-        ");
-
-        await page.RouteAsync("**/*", async route =>
-        {
-            var type = route.Request.ResourceType;
-            if (type is "media" or "font")
-                await route.AbortAsync();
-            else
-                await route.ContinueAsync();
-        });
-
-        var interceptedApiPrices = new ConcurrentBag<decimal>();
-        page.Response += async (_, response) =>
-        {
-            try
-            {
-                if (response.Status == 200 &&
-                    (response.Request.ResourceType is "xhr" or "fetch") &&
-                    (response.Headers.TryGetValue("content-type", out var ct) && ct.Contains("json")))
-                {
-                    var json = await response.TextAsync();
-                    if (json.Length > 20 && json.Length < 500_000)
-                    {
-                        var priceFromApi = TryExtractPriceFromRawJson(json);
-                        if (priceFromApi is > 50)
-                            interceptedApiPrices.Add(priceFromApi.Value);
-                    }
-                }
-            }
-            catch { }
-        };
-
         try
         {
-            // STEP 1: If it's an affiliate/short link (fktr.in, bitli.in, amzn.to, etc.),
-            // unroll all intermediate hops (inr.deals, extp.in, dl.flipkart) first!
+            // STEP 1: Unroll short/affiliate links via HttpClient FIRST so we pick the right browser (Firefox vs Chromium)
             string resolvedUrl = rawUrl.Trim();
             if (!IsDirectProductStoreUrl(resolvedUrl))
             {
-                resolvedUrl = await UnrollAffiliateLinkAsync(page, resolvedUrl);
-                _logger.LogInformation("Unrolled short link {RawUrl} -> {ResolvedUrl}", rawUrl, resolvedUrl);
+                resolvedUrl = await UnrollViaHttpAsync(resolvedUrl);
             }
 
-            // STEP 2: Detect the real store and clean tracking parameters (just like copying from browser!)
-            string key = NormalizeWebsiteKey(websiteName, resolvedUrl);
-            string cleanUrl = CleanTrackingUrl(key, resolvedUrl);
+            string storeKey = NormalizeWebsiteKey(websiteName, resolvedUrl);
+            bool useFirefox = ShouldUseFirefox(storeKey);
+            var browser = await GetBrowserForStoreAsync(storeKey);
 
-            return await ScrapeUniversalPipelineAsync(page, key, cleanUrl, interceptedApiPrices);
+            await using var context = await browser.NewContextAsync(new BrowserNewContextOptions
+            {
+                Locale = "en-IN",
+                TimezoneId = "Asia/Kolkata",
+                ViewportSize = new ViewportSize { Width = 1440, Height = 900 },
+                Geolocation = new Geolocation { Latitude = 23.0225f, Longitude = 72.5714f },
+                Permissions = ["geolocation"],
+                IgnoreHTTPSErrors = true,
+                ExtraHTTPHeaders = new Dictionary<string, string>
+                {
+                    ["Accept-Language"] = "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
+                    ["Referer"] = "https://www.google.com/"
+                }
+            });
+
+            var page = await context.NewPageAsync();
+
+            // Browser-appropriate stealth (NEVER inject window.chrome into Firefox!)
+            if (useFirefox)
+            {
+                await page.AddInitScriptAsync(@"
+                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                    Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en-US', 'en'] });
+                ");
+            }
+            else
+            {
+                await page.AddInitScriptAsync(@"
+                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                    window.chrome = { runtime: {} };
+                    Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en-US', 'en'] });
+                    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+                ");
+            }
+
+            await page.RouteAsync("**/*", async route =>
+            {
+                var type = route.Request.ResourceType;
+                if (type is "media" or "font")
+                    await route.AbortAsync();
+                else
+                    await route.ContinueAsync();
+            });
+
+            var interceptedApiPrices = new ConcurrentBag<decimal>();
+            page.Response += async (_, response) =>
+            {
+                try
+                {
+                    if (response.Status == 200 &&
+                        (response.Request.ResourceType is "xhr" or "fetch") &&
+                        response.Headers.TryGetValue("content-type", out var ct) &&
+                        ct.Contains("json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var json = await response.TextAsync();
+                        if (json.Length > 20 && json.Length < 500_000)
+                        {
+                            var priceFromApi = TryExtractPriceFromRawJson(json);
+                            if (priceFromApi is > 50)
+                                interceptedApiPrices.Add(priceFromApi.Value);
+                        }
+                    }
+                }
+                catch { }
+            };
+
+            // If HttpClient couldn't unroll a JS-only redirector, let Playwright finish unrolling it
+            if (!IsDirectProductStoreUrl(resolvedUrl))
+            {
+                resolvedUrl = await UnrollViaPlaywrightAsync(page, resolvedUrl);
+                _logger.LogInformation("Unrolled short link {RawUrl} -> {ResolvedUrl}", rawUrl, resolvedUrl);
+                storeKey = NormalizeWebsiteKey(websiteName, resolvedUrl);
+            }
+
+            string cleanUrl = CleanTrackingUrl(storeKey, resolvedUrl);
+            return await ScrapeUniversalPipelineAsync(page, storeKey, cleanUrl, interceptedApiPrices);
         }
         catch (Exception ex)
         {
@@ -151,11 +173,10 @@ public class SmartPriceScraperService : IAsyncDisposable
     }
 
     // =========================================================================
-    // AFFILIATE LINK UNROLLER (Handles fktr.in, bitli.in, inr.deals, dl.flipkart)
+    // AFFILIATE LINK UNROLLERS
     // =========================================================================
-    private async Task<string> UnrollAffiliateLinkAsync(IPage page, string shortUrl)
+    private static async Task<string> UnrollViaHttpAsync(string shortUrl)
     {
-        // 1. Try fast HTTP / HTML meta-refresh extraction first
         try
         {
             using var handler = new HttpClientHandler
@@ -165,7 +186,7 @@ public class SmartPriceScraperService : IAsyncDisposable
             };
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
             client.DefaultRequestHeaders.UserAgent.ParseAdd(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0");
 
             string currentUrl = shortUrl;
             for (int hop = 0; hop < 5; hop++)
@@ -173,7 +194,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                 using var response = await client.GetAsync(currentUrl);
                 var landed = response.RequestMessage?.RequestUri?.ToString() ?? currentUrl;
 
-                // If embedded target URL is inside a query param (e.g., ?url=https%3A%2F%2Fwww.flipkart.com...)
                 var embedded = TryExtractEmbeddedStoreUrl(landed);
                 if (!string.IsNullOrEmpty(embedded))
                     return embedded;
@@ -182,8 +202,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                     return landed;
 
                 var html = await response.Content.ReadAsStringAsync();
-
-                // Check if HTML contains an embedded store URL in meta refresh or JS window.location
                 var htmlEmbedded = TryExtractStoreUrlFromHtml(html);
                 if (!string.IsNullOrEmpty(htmlEmbedded))
                 {
@@ -197,12 +215,13 @@ public class SmartPriceScraperService : IAsyncDisposable
                 break;
             }
         }
-        catch
-        {
-            // Fallback to full Playwright browser navigation below
-        }
+        catch { }
 
-        // 2. Fallback: Let Playwright open the short link and wait until it lands on a real store domain!
+        return shortUrl;
+    }
+
+    private static async Task<string> UnrollViaPlaywrightAsync(IPage page, string shortUrl)
+    {
         try
         {
             await page.GotoAsync(shortUrl, new PageGotoOptions
@@ -211,8 +230,7 @@ public class SmartPriceScraperService : IAsyncDisposable
                 Timeout = 25000
             });
 
-            // Poll every 500ms for up to 12 seconds while JS / Meta-Refresh redirects through inr.deals / extp.in
-            for (int i = 0; i < 24; i++)
+            for (int i = 0; i < 20; i++)
             {
                 var current = page.Url;
 
@@ -223,7 +241,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                 if (IsDirectProductStoreUrl(current))
                     return current;
 
-                // Check if the splash page has a direct link or meta refresh in the DOM
                 var html = await page.ContentAsync();
                 var fromDom = TryExtractStoreUrlFromHtml(html);
                 if (!string.IsNullOrEmpty(fromDom) && IsDirectProductStoreUrl(fromDom))
@@ -243,8 +260,6 @@ public class SmartPriceScraperService : IAsyncDisposable
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
 
         var host = uri.Host.ToLowerInvariant();
-
-        // Note: dl.flipkart.com is a redirector, whereas www.flipkart.com is the actual store
         if (host.StartsWith("dl.flipkart.")) return false;
 
         return host.Contains("amazon.in") ||
@@ -264,11 +279,10 @@ public class SmartPriceScraperService : IAsyncDisposable
 
     private static string? TryExtractEmbeddedStoreUrl(string url)
     {
-        // Affiliate trackers like inr.deals, cue, or EarnKaro often pass ?url=https%3A%2F%2Fwww.flipkart.com...
         var decoded = WebUtility.UrlDecode(url);
         var match = Regex.Match(
             decoded,
-            @"https?://(?:www\.)?(?:flipkart\.com|amazon\.in|myntra\.com|ajio\.com|croma\.com|reliancedigital\.in|vijaysales\.com|jiomart\.com)[^\s""'<>]+",
+            @"https?://(?:www\.)?(?:flipkart\.com|amazon\.in|myntra\.com|ajio\.com|croma\.com|reliancedigital\.in|vijaysales\.com|jiomart\.com|bigbasket\.com|swiggy\.com|tatacliq\.com|tataneu\.com)[^\s""'<>]+",
             RegexOptions.IgnoreCase);
 
         return match.Success ? match.Value : null;
@@ -278,12 +292,10 @@ public class SmartPriceScraperService : IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(html)) return null;
 
-        // 1. Check if the final store URL is directly present in the redirect page's JS/HTML
         var directMatch = TryExtractEmbeddedStoreUrl(html);
         if (!string.IsNullOrEmpty(directMatch))
             return WebUtility.HtmlDecode(directMatch);
 
-        // 2. Check <meta http-equiv="refresh" content="0;url=...">
         var metaMatch = Regex.Match(
             html,
             @"content=[""'][^""']*url\s*=\s*([^""'\s>]+)",
@@ -291,7 +303,6 @@ public class SmartPriceScraperService : IAsyncDisposable
         if (metaMatch.Success)
             return WebUtility.HtmlDecode(metaMatch.Groups[1].Value.Trim('\'', '"'));
 
-        // 3. Check window.location.href / window.location.replace("...")
         var jsMatch = Regex.Match(
             html,
             @"location(?:\.href|\.replace)?\s*(?:=|\()\s*[""'](https?://[^""']+)[""']",
@@ -311,7 +322,6 @@ public class SmartPriceScraperService : IAsyncDisposable
         string url,
         ConcurrentBag<decimal> interceptedApiPrices)
     {
-        // Navigate to the clean, unrolled product URL (unless already on it)
         if (page.Url != url)
         {
             try
@@ -328,42 +338,32 @@ public class SmartPriceScraperService : IAsyncDisposable
             }
         }
 
-        // Re-verify storeKey from final page.Url
         string landedStoreKey = NormalizeWebsiteKey(null, page.Url);
         if (landedStoreKey != "unknown" && !string.IsNullOrEmpty(landedStoreKey))
-        {
             storeKey = landedStoreKey;
-        }
 
-        // Wait for React / Next.js / Angular hydration
-        int initialWaitMs = storeKey is "swiggyinstamart" or "reliancedigital" or "croma" or "tataneu" ? 3500 : 2500;
+        // Wait for SPA hydration (Myntra/Croma/Reliance/Swiggy/TataNeu need extra time)
+        int initialWaitMs = storeKey is "myntra" or "ajio" or "swiggyinstamart" or "reliancedigital" or "croma" or "tataneu" or "jiomart"
+            ? 4000
+            : 2500;
         await page.WaitForTimeoutAsync(initialWaitMs);
 
-        // Dismiss Login / Location Popups (Flipkart, Myntra, etc.)
         await DismissPopupsAsync(page);
 
-        // Scroll slightly to trigger lazy-rendered price & bank offer widgets
         await page.EvaluateAsync("window.scrollBy(0, 300)");
         await page.WaitForTimeoutAsync(800);
 
-        // Check for Amazon CAPTCHA
         if (storeKey == "amazon" && await page.Locator("input#captchacharacters").CountAsync() > 0)
             return new ScrapeResult(false, null, 0, 0, null, [], false, "Blocked by Amazon CAPTCHA");
 
         var pageTitle = await page.TitleAsync();
         var bodyText = await page.Locator("body").InnerTextAsync();
-
-        // Check Out-of-Stock Status
         bool isOutOfStock = CheckIfOutOfStock(storeKey, bodyText);
 
-        // =====================================================================
-        // PRICE EXTRACTION WATERFALL (6 LAYERS)
-        // =====================================================================
         decimal? listedPrice = null;
 
         // LAYER 1: Store-Specific Primary CSS Selectors
-        var selectors = GetStoreSelectors(storeKey);
-        foreach (var sel in selectors)
+        foreach (var sel in GetStoreSelectors(storeKey))
         {
             var loc = page.Locator(sel).First;
             if (await loc.CountAsync() > 0)
@@ -374,35 +374,25 @@ public class SmartPriceScraperService : IAsyncDisposable
             }
         }
 
-        // LAYER 2: JSON-LD SEO Schema (<script type="application/ld+json">)
+        // LAYER 2: JSON-LD SEO Schema
         if (listedPrice is null or <= 0)
-        {
             listedPrice = await ExtractPriceFromJsonLdAsync(page);
-        }
 
-        // LAYER 3: OpenGraph & Product Meta Tags (<meta property="product:price:amount" content="...">)
+        // LAYER 3: OpenGraph & Product Meta Tags
         if (listedPrice is null or <= 0)
-        {
             listedPrice = await ExtractPriceFromMetaTagsAsync(page);
-        }
 
-        // LAYER 4: Embedded Window JS State (__INITIAL_STATE__, __NEXT_DATA__, __myx) + Visual Font-Size Scanner
+        // LAYER 4: Embedded Window JS State + Visual Font-Size Scanner
         if (listedPrice is null or <= 0)
-        {
             listedPrice = await ExtractFromJsStateAndVisualDomAsync(page);
-        }
 
         // LAYER 5: Visible Body Text Regex Patterns
         if (listedPrice is null or <= 0)
-        {
             listedPrice = ExtractPriceFromBodyTextRegex(bodyText);
-        }
 
         // LAYER 6: Intercepted XHR/Fetch Network JSON Responses
         if (listedPrice is null or <= 0 && !interceptedApiPrices.IsEmpty)
-        {
             listedPrice = interceptedApiPrices.FirstOrDefault(p => p > 0);
-        }
 
         if (listedPrice is null or <= 0)
         {
@@ -417,9 +407,6 @@ public class SmartPriceScraperService : IAsyncDisposable
                 ErrorMessage: $"Price not found on {storeKey} (Page Title: {pageTitle}, Final URL: {page.Url})");
         }
 
-        // =====================================================================
-        // COUPON & BANK CARD OFFER EXTRACTION
-        // =====================================================================
         decimal couponDiscount = 0;
         if (storeKey == "amazon")
         {
@@ -805,7 +792,6 @@ public class SmartPriceScraperService : IAsyncDisposable
     {
         var parsedCards = BankOfferParser.ParseOffers(rawOfferTexts, listedPrice, websiteName);
         decimal maxCardDiscount = parsedCards.FirstOrDefault()?.DiscountAmount ?? 0;
-
         decimal effectivePrice = listedPrice - couponDiscount - maxCardDiscount;
 
         return new ScrapeResult(
@@ -855,13 +841,13 @@ public class SmartPriceScraperService : IAsyncDisposable
         if (urlLower.Contains("jiomart.")) return "jiomart";
         if (urlLower.Contains("tataneu.") || urlLower.Contains("tatacliq.")) return "tataneu";
 
-        var nameLower = (websiteName ?? "unknown").ToLowerInvariant().Replace(" ", "");
-        return nameLower;
+        return (websiteName ?? "unknown").ToLowerInvariant().Replace(" ", "");
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_browser != null) await _browser.CloseAsync();
+        if (_chromiumBrowser != null) await _chromiumBrowser.CloseAsync();
+        if (_firefoxBrowser != null) await _firefoxBrowser.CloseAsync();
         _playwright?.Dispose();
     }
 }

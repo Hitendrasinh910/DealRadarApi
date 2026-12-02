@@ -21,7 +21,7 @@ public static class DealMarginCalculator
         // Rule 1: More than 10% profit -> 💥 LOOT DEAL (10%+)
         if (marginPct > 10.0m)
         {
-            return new MarginEvaluation(marginAmount, marginPct, "💥 LOOT DEAL (10%+ Profit)", true);
+            return new MarginEvaluation(marginAmount, marginPct, "💥 BIG LOOT DEAL (10%+ Profit)", true);
         }
 
         // Rule 2: 5% to 10% profit -> 🔥 LOOT DEAL
