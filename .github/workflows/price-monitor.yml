@@ -44,7 +44,7 @@ jobs:
       - name: Install Playwright & Chromium
         run: |
           PLAYWRIGHT_SCRIPT=$(find . -path "*/bin/Release/*" -name "playwright.ps1" | head -n 1)
-          pwsh "$PLAYWRIGHT_SCRIPT" install --with-deps chromium
+          pwsh "$PLAYWRIGHT_SCRIPT" install --with-deps chromium firefox
 
       - name: Execute Scraper Loop
         env:
