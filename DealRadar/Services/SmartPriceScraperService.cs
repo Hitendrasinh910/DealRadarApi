@@ -522,7 +522,7 @@ public class SmartPriceScraperService : IAsyncDisposable
 
         // Keep Myntra URLs untouched (stripping utm_source/shared=true triggers "Site Maintenance")
         if (storeKey == "myntra")
-            return rawUrl;
+            return rawUrl.Replace("myntra.com/mailers/", "myntra.com/", StringComparison.OrdinalIgnoreCase);
 
         if (storeKey == "amazon")
         {
