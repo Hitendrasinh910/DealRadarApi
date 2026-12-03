@@ -73,38 +73,6 @@ public class SmartPriceScraperService : IAsyncDisposable
         }
     }
 
-    private static async Task<ScrapeResult?> TryFetchMyntraApiAsync(string url)
-    {
-        var idMatch = Regex.Match(url, @"/(\d{6,10})/buy", RegexOptions.IgnoreCase);
-        if (!idMatch.Success) return null;
-
-        string styleId = idMatch.Groups[1].Value;
-        using var handler = new HttpClientHandler { UseCookies = true, AutomaticDecompression = DecompressionMethods.All };
-        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
-
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0");
-        client.DefaultRequestHeaders.Add("Accept", "application/json");
-        client.DefaultRequestHeaders.Add("x-myntraweb", "Yes");
-
-        // Step 1: Hit homepage to get valid session cookies
-        await client.GetAsync("https://www.myntra.com/");
-
-        // Step 2: Fetch product JSON
-        var response = await client.GetAsync($"https://www.myntra.com/gateway/v2/product/{styleId}");
-        if (!response.IsSuccessStatusCode) return null;
-
-        var json = await response.Content.ReadAsStringAsync();
-        var priceMatch = Regex.Match(json, @"""discounted""\s*:\s*(\d+)");
-        if (!priceMatch.Success) priceMatch = Regex.Match(json, @"""mrp""\s*:\s*(\d+)");
-
-        if (priceMatch.Success && decimal.TryParse(priceMatch.Groups[1].Value, out var price) && price > 0)
-        {
-            return new ScrapeResult(true, price, 0, 0, price, [], true);
-        }
-
-        return null;
-    }
-
     public async Task<ScrapeResult> FetchPriceAsync(string websiteName, string rawUrl)
     {
         try
@@ -117,21 +85,10 @@ public class SmartPriceScraperService : IAsyncDisposable
             }
 
             string storeKey = NormalizeWebsiteKey(websiteName, resolvedUrl);
-
-            // Try Myntra's JSON API first before launching Firefox
-            if (storeKey == "myntra")
-            {
-                var apiResult = await TryFetchMyntraApiAsync(resolvedUrl);
-                if (apiResult != null && apiResult.IsSuccess)
-                {
-                    return apiResult;
-                }
-            }
-
             bool useFirefox = ShouldUseFirefox(storeKey);
             var browser = await GetBrowserForStoreAsync(storeKey);
 
-            await using var context = await browser.NewContextAsync(new BrowserNewContextOptions
+            var contextOptions = new BrowserNewContextOptions
             {
                 Locale = "en-IN",
                 TimezoneId = "Asia/Kolkata",
@@ -144,26 +101,39 @@ public class SmartPriceScraperService : IAsyncDisposable
                     ["Accept-Language"] = "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
                     ["Referer"] = "https://www.google.com/"
                 }
-            });
+            };
 
+            // Route Akamai-protected stores (Myntra, Croma, Ajio, etc.) through Indian proxy if configured
+            var proxyServer = Environment.GetEnvironmentVariable("PROXY_SERVER");
+            if (useFirefox && !string.IsNullOrWhiteSpace(proxyServer))
+            {
+                contextOptions.Proxy = new Proxy
+                {
+                    Server = proxyServer.Trim(),
+                    Username = Environment.GetEnvironmentVariable("PROXY_USER")?.Trim(),
+                    Password = Environment.GetEnvironmentVariable("PROXY_PASS")?.Trim()
+                };
+            }
+
+            await using var context = await browser.NewContextAsync(contextOptions);
             var page = await context.NewPageAsync();
 
             // Browser-appropriate stealth (NEVER inject window.chrome into Firefox!)
             if (useFirefox)
             {
                 await page.AddInitScriptAsync(@"
-                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                    Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en-US', 'en'] });
-                ");
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en-US', 'en'] });
+            ");
             }
             else
             {
                 await page.AddInitScriptAsync(@"
-                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                    window.chrome = { runtime: {} };
-                    Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en-US', 'en'] });
-                    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-                ");
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                window.chrome = { runtime: {} };
+                Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en-US', 'en'] });
+                Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+            ");
             }
 
             await page.RouteAsync("**/*", async route =>
