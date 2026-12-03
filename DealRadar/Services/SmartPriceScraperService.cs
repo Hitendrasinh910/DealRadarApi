@@ -73,6 +73,38 @@ public class SmartPriceScraperService : IAsyncDisposable
         }
     }
 
+    private static async Task<ScrapeResult?> TryFetchMyntraApiAsync(string url)
+    {
+        var idMatch = Regex.Match(url, @"/(\d{6,10})/buy", RegexOptions.IgnoreCase);
+        if (!idMatch.Success) return null;
+
+        string styleId = idMatch.Groups[1].Value;
+        using var handler = new HttpClientHandler { UseCookies = true, AutomaticDecompression = DecompressionMethods.All };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0");
+        client.DefaultRequestHeaders.Add("Accept", "application/json");
+        client.DefaultRequestHeaders.Add("x-myntraweb", "Yes");
+
+        // Step 1: Hit homepage to get valid session cookies
+        await client.GetAsync("https://www.myntra.com/");
+
+        // Step 2: Fetch product JSON
+        var response = await client.GetAsync($"https://www.myntra.com/gateway/v2/product/{styleId}");
+        if (!response.IsSuccessStatusCode) return null;
+
+        var json = await response.Content.ReadAsStringAsync();
+        var priceMatch = Regex.Match(json, @"""discounted""\s*:\s*(\d+)");
+        if (!priceMatch.Success) priceMatch = Regex.Match(json, @"""mrp""\s*:\s*(\d+)");
+
+        if (priceMatch.Success && decimal.TryParse(priceMatch.Groups[1].Value, out var price) && price > 0)
+        {
+            return new ScrapeResult(true, price, 0, 0, price, [], true);
+        }
+
+        return null;
+    }
+
     public async Task<ScrapeResult> FetchPriceAsync(string websiteName, string rawUrl)
     {
         try
@@ -85,6 +117,17 @@ public class SmartPriceScraperService : IAsyncDisposable
             }
 
             string storeKey = NormalizeWebsiteKey(websiteName, resolvedUrl);
+
+            // Try Myntra's JSON API first before launching Firefox
+            if (storeKey == "myntra")
+            {
+                var apiResult = await TryFetchMyntraApiAsync(resolvedUrl);
+                if (apiResult != null && apiResult.IsSuccess)
+                {
+                    return apiResult;
+                }
+            }
+
             bool useFirefox = ShouldUseFirefox(storeKey);
             var browser = await GetBrowserForStoreAsync(storeKey);
 
