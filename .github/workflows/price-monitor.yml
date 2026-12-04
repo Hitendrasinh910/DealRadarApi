@@ -52,9 +52,7 @@ jobs:
           Telegram__BotToken: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           Telegram__ChatId: ${{ secrets.TELEGRAM_CHAT_ID }}
           TARGET_PRODUCT_ID: ${{ github.event.inputs.productId }}
-          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
-          PROXY_USER: ${{ secrets.PROXY_USER }}
-          PROXY_PASS: ${{ secrets.PROXY_PASS }}
+          SERPBASE_API_KEY: ${{ secrets.SERPBASE_API_KEY }}
         run: |
           # If a specific productId was clicked on the Angular Dashboard ("Check Price" button),
           # scan ONLY that product once and exit immediately!
