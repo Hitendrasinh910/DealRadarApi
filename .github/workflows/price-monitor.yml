@@ -52,6 +52,7 @@ jobs:
           Telegram__BotToken: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           Telegram__ChatId: ${{ secrets.TELEGRAM_CHAT_ID }}
           TARGET_PRODUCT_ID: ${{ github.event.inputs.productId }}
+          SERPBASE_API_KEY: ${{ secrets.SERPBASE_API_KEY }}
         run: |
           # If a specific productId was clicked on the Angular Dashboard ("Check Price" button),
           # scan ONLY that product once and exit immediately!
@@ -73,32 +74,25 @@ jobs:
           done
           
       - name: Delete Older Workflow Runs
+        if: always() && (github.event.inputs.productId == '' || github.event.inputs.productId == '0')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "Fetching older runs for deletion..."
-          # Get the IDs of runs for this workflow, excluding the current run ($GITHUB_RUN_ID)
-          # We keep the 5 most recent runs to be safe and delete the rest.
-          run_ids=$(gh run list --workflow "price-monitor.yml" --limit 100 --json databaseId -q ".[].databaseId" | grep -v "^$GITHUB_RUN_ID$")
-          
-          # Convert to array
+          echo "Fetching older completed runs for deletion..."
+          run_ids=$(gh run list --workflow "price-monitor.yml" --status completed --limit 100 --json databaseId -q ".[].databaseId" | grep -v "^$GITHUB_RUN_ID$")
           run_ids_arr=($run_ids)
-          
-          # Number of runs to keep (adjust as needed)
           keep_count=5
-          
+
           if [ ${#run_ids_arr[@]} -gt $keep_count ]; then
-            echo "Deleting ${#run_ids_arr[@]} older runs (keeping $keep_count)..."
-            # Delete runs starting from the keep_count index
+            echo "Deleting $((${#run_ids_arr[@]} - keep_count)) older runs (keeping $keep_count)..."
             for id in "${run_ids_arr[@]:$keep_count}"; do
-              echo "Deleting run ID: $id"
               gh run delete "$id" || echo "Failed to delete $id, moving on"
             done
             echo "Cleanup complete."
           else
             echo "Not enough runs to delete (found ${#run_ids_arr[@]}, keeping $keep_count)."
           fi
-
+          
       - name: Chain Next Run Immediately (Never Stops!)
         if: always() && (github.event.inputs.productId == '' || github.event.inputs.productId == '0')
         env:
