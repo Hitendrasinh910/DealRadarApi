@@ -202,36 +202,30 @@ public class SmartPriceScraperService : IAsyncDisposable
                 "https://api.serpbase.dev/myntra/product",
                 new { url = cleanUrl });
 
+            var json = await response.Content.ReadAsStringAsync();
+
             if (!response.IsSuccessStatusCode)
             {
-                _logger.LogWarning("SerpBase Myntra API returned {StatusCode} for {Url}",
-                    response.StatusCode, cleanUrl);
+                _logger.LogWarning("SerpBase Myntra API returned {StatusCode}: {Body}",
+                    response.StatusCode, json.Length > 300 ? json[..300] : json);
                 return null;
             }
 
-            var json = await response.Content.ReadAsStringAsync();
             using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object)
-                root = dataEl;
-            else if (root.TryGetProperty("product", out var prodEl) && prodEl.ValueKind == JsonValueKind.Object)
-                root = prodEl;
-
-            decimal? price = TryReadDecimal(root, "price", "discounted_price", "selling_price", "discountedPrice");
-            if (!price.HasValue || price.Value <= 0)
-                price = TryExtractPriceFromRawJson(json);
-
-            bool isInStock = true;
-            if (root.TryGetProperty("in_stock", out var stockEl) && stockEl.ValueKind == JsonValueKind.False)
-                isInStock = false;
-            else if (root.TryGetProperty("outOfStock", out var oosEl) && oosEl.ValueKind == JsonValueKind.True)
-                isInStock = false;
+            decimal? price = FindPriceInJsonElement(doc.RootElement);
 
             if (price.HasValue && price.Value > 0)
             {
+                bool isInStock = !json.Contains("\"in_stock\":false", StringComparison.OrdinalIgnoreCase) &&
+                                 !json.Contains("\"outOfStock\":true", StringComparison.OrdinalIgnoreCase);
+
+                _logger.LogInformation("SerpBase fetched Myntra price ₹{Price} for {Url}", price.Value, cleanUrl);
                 return new ScrapeResult(true, price.Value, 0, 0, price.Value, [], isInStock);
             }
+
+            // Log snippet so we can see the exact JSON schema if parsing missed
+            _logger.LogWarning("SerpBase returned 200 OK but price was not parsed. Raw JSON: {Snippet}",
+                json.Length > 500 ? json[..500] : json);
 
             return null;
         }
@@ -242,20 +236,55 @@ public class SmartPriceScraperService : IAsyncDisposable
         }
     }
 
-    private static decimal? TryReadDecimal(JsonElement element, params string[] propertyNames)
+    private static decimal? FindPriceInJsonElement(JsonElement element)
     {
-        foreach (var name in propertyNames)
+        string[] priorityKeys =
+        [
+            "discounted_price", "discountedPrice", "selling_price", "sellingPrice",
+            "current_price", "currentPrice", "sale_price", "salePrice",
+            "offer_price", "offerPrice", "final_price", "finalPrice",
+            "discounted", "price"
+        ];
+
+        if (element.ValueKind == JsonValueKind.Object)
         {
-            if (!element.TryGetProperty(name, out var prop)) continue;
-            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDecimal(out var num))
-                return num;
-            if (prop.ValueKind == JsonValueKind.String)
+            // 1. Check priority price keys at this level
+            foreach (var key in priorityKeys)
             {
-                var cleaned = Regex.Replace(prop.GetString() ?? "", @"[^\d.]", "");
-                if (decimal.TryParse(cleaned, out var parsed))
-                    return parsed;
+                foreach (var prop in element.EnumerateObject())
+                {
+                    if (!prop.Name.Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDecimal(out var num) && num > 0)
+                        return num;
+
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        var parsed = ParsePrice(prop.Value.GetString());
+                        if (parsed is > 0) return parsed;
+                    }
+                }
+            }
+
+            // 2. Recursively search nested objects (e.g., data, result, product, pricing, offers)
+            foreach (var prop in element.EnumerateObject())
+            {
+                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                {
+                    var nested = FindPriceInJsonElement(prop.Value);
+                    if (nested is > 0) return nested;
+                }
             }
         }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+            {
+                var nested = FindPriceInJsonElement(item);
+                if (nested is > 0) return nested;
+            }
+        }
+
         return null;
     }
 
