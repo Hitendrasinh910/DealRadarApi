@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Playwright;
 
@@ -85,10 +87,20 @@ public class SmartPriceScraperService : IAsyncDisposable
             }
 
             string storeKey = NormalizeWebsiteKey(websiteName, resolvedUrl);
+
+            // STEP 2: Use SerpBase JSON API for Myntra if SERPBASE_API_KEY is configured
+            if (storeKey == "myntra")
+            {
+                string cleanMyntraUrl = CleanTrackingUrl(storeKey, resolvedUrl);
+                var apiResult = await TryFetchMyntraViaSerpBaseAsync(cleanMyntraUrl);
+                if (apiResult != null && apiResult.IsSuccess)
+                    return apiResult;
+            }
+
             bool useFirefox = ShouldUseFirefox(storeKey);
             var browser = await GetBrowserForStoreAsync(storeKey);
 
-            var contextOptions = new BrowserNewContextOptions
+            await using var context = await browser.NewContextAsync(new BrowserNewContextOptions
             {
                 Locale = "en-IN",
                 TimezoneId = "Asia/Kolkata",
@@ -101,21 +113,8 @@ public class SmartPriceScraperService : IAsyncDisposable
                     ["Accept-Language"] = "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
                     ["Referer"] = "https://www.google.com/"
                 }
-            };
+            });
 
-            // Route Akamai-protected stores (Myntra, Croma, Ajio, etc.) through Indian proxy if configured
-            var proxyServer = Environment.GetEnvironmentVariable("PROXY_SERVER");
-            if (useFirefox && !string.IsNullOrWhiteSpace(proxyServer))
-            {
-                contextOptions.Proxy = new Proxy
-                {
-                    Server = proxyServer.Trim(),
-                    Username = Environment.GetEnvironmentVariable("PROXY_USER")?.Trim(),
-                    Password = Environment.GetEnvironmentVariable("PROXY_PASS")?.Trim()
-                };
-            }
-
-            await using var context = await browser.NewContextAsync(contextOptions);
             var page = await context.NewPageAsync();
 
             // Browser-appropriate stealth (NEVER inject window.chrome into Firefox!)
@@ -183,6 +182,81 @@ public class SmartPriceScraperService : IAsyncDisposable
             _logger.LogError(ex, "Error scraping {Website} ({Url})", websiteName, rawUrl);
             return new ScrapeResult(false, null, 0, 0, null, [], false, ex.Message);
         }
+    }
+
+    // =========================================================================
+    // SERPBASE MYNTRA JSON API
+    // =========================================================================
+    private async Task<ScrapeResult?> TryFetchMyntraViaSerpBaseAsync(string cleanUrl)
+    {
+        var apiKey = Environment.GetEnvironmentVariable("SERPBASE_API_KEY");
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return null;
+
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            client.DefaultRequestHeaders.Add("X-API-Key", apiKey.Trim());
+
+            var response = await client.PostAsJsonAsync(
+                "https://api.serpbase.dev/myntra/product",
+                new { url = cleanUrl });
+
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("SerpBase Myntra API returned {StatusCode} for {Url}",
+                    response.StatusCode, cleanUrl);
+                return null;
+            }
+
+            var json = await response.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object)
+                root = dataEl;
+            else if (root.TryGetProperty("product", out var prodEl) && prodEl.ValueKind == JsonValueKind.Object)
+                root = prodEl;
+
+            decimal? price = TryReadDecimal(root, "price", "discounted_price", "selling_price", "discountedPrice");
+            if (!price.HasValue || price.Value <= 0)
+                price = TryExtractPriceFromRawJson(json);
+
+            bool isInStock = true;
+            if (root.TryGetProperty("in_stock", out var stockEl) && stockEl.ValueKind == JsonValueKind.False)
+                isInStock = false;
+            else if (root.TryGetProperty("outOfStock", out var oosEl) && oosEl.ValueKind == JsonValueKind.True)
+                isInStock = false;
+
+            if (price.HasValue && price.Value > 0)
+            {
+                return new ScrapeResult(true, price.Value, 0, 0, price.Value, [], isInStock);
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "SerpBase Myntra API call failed for {Url}", cleanUrl);
+            return null;
+        }
+    }
+
+    private static decimal? TryReadDecimal(JsonElement element, params string[] propertyNames)
+    {
+        foreach (var name in propertyNames)
+        {
+            if (!element.TryGetProperty(name, out var prop)) continue;
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDecimal(out var num))
+                return num;
+            if (prop.ValueKind == JsonValueKind.String)
+            {
+                var cleaned = Regex.Replace(prop.GetString() ?? "", @"[^\d.]", "");
+                if (decimal.TryParse(cleaned, out var parsed))
+                    return parsed;
+            }
+        }
+        return null;
     }
 
     // =========================================================================
