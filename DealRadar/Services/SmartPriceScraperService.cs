@@ -193,95 +193,109 @@ public class SmartPriceScraperService : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(apiKey))
             return null;
 
-        try
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        client.DefaultRequestHeaders.Add("X-API-Key", apiKey.Trim());
+
+        for (int attempt = 1; attempt <= 2; attempt++)
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
-            client.DefaultRequestHeaders.Add("X-API-Key", apiKey.Trim());
-
-            var response = await client.PostAsJsonAsync(
-                "https://api.serpbase.dev/myntra/product",
-                new { url = cleanUrl });
-
-            var json = await response.Content.ReadAsStringAsync();
-
-            if (!response.IsSuccessStatusCode)
+            try
             {
-                _logger.LogWarning("SerpBase Myntra API returned {StatusCode}: {Body}",
-                    response.StatusCode, json.Length > 300 ? json[..300] : json);
+                var response = await client.PostAsJsonAsync(
+                    "https://api.serpbase.dev/myntra/product",
+                    new { url = cleanUrl });
+
+                var json = await response.Content.ReadAsStringAsync();
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("SerpBase Myntra API returned {StatusCode}: {Body}",
+                        response.StatusCode, json.Length > 300 ? json[..300] : json);
+                    return null;
+                }
+
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                // Retry once on transient upstream 1502 (0 credits charged)
+                if (root.TryGetProperty("error", out var errEl))
+                {
+                    _logger.LogWarning("SerpBase attempt {Attempt} upstream error: {Error}", attempt, errEl.GetString());
+                    if (attempt == 1)
+                    {
+                        await Task.Delay(2000);
+                        continue;
+                    }
+                    return null;
+                }
+
+                var searchRoot = root.TryGetProperty("product", out var prodEl) ? prodEl : root;
+                decimal? price = ExtractSerpBasePrice(searchRoot);
+
+                if (price.HasValue && price.Value > 0)
+                {
+                    bool isInStock = !json.Contains("\"in_stock\":false", StringComparison.OrdinalIgnoreCase) &&
+                                     !json.Contains("\"outOfStock\":true", StringComparison.OrdinalIgnoreCase);
+
+                    _logger.LogInformation("SerpBase fetched Myntra price ₹{Price} for {Url}", price.Value, cleanUrl);
+                    return new ScrapeResult(true, price.Value, 0, 0, price.Value, [], isInStock);
+                }
+
+                _logger.LogWarning("SerpBase returned 200 OK but price was not parsed. Raw JSON: {Snippet}",
+                    json.Length > 500 ? json[..500] : json);
                 return null;
             }
-
-            using var doc = JsonDocument.Parse(json);
-            decimal? price = FindPriceInJsonElement(doc.RootElement);
-
-            if (price.HasValue && price.Value > 0)
+            catch (Exception ex)
             {
-                bool isInStock = !json.Contains("\"in_stock\":false", StringComparison.OrdinalIgnoreCase) &&
-                                 !json.Contains("\"outOfStock\":true", StringComparison.OrdinalIgnoreCase);
-
-                _logger.LogInformation("SerpBase fetched Myntra price ₹{Price} for {Url}", price.Value, cleanUrl);
-                return new ScrapeResult(true, price.Value, 0, 0, price.Value, [], isInStock);
+                _logger.LogWarning(ex, "SerpBase Myntra API call failed on attempt {Attempt} for {Url}", attempt, cleanUrl);
+                if (attempt == 1) await Task.Delay(2000);
             }
-
-            // Log snippet so we can see the exact JSON schema if parsing missed
-            _logger.LogWarning("SerpBase returned 200 OK but price was not parsed. Raw JSON: {Snippet}",
-                json.Length > 500 ? json[..500] : json);
-
-            return null;
         }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "SerpBase Myntra API call failed for {Url}", cleanUrl);
-            return null;
-        }
+
+        return null;
     }
 
-    private static decimal? FindPriceInJsonElement(JsonElement element)
+    private static decimal? ExtractSerpBasePrice(JsonElement element)
     {
+        if (element.ValueKind != JsonValueKind.Object)
+            return null;
+
+        // Selling price keys first, MRP (list_price) last as fallback
         string[] priorityKeys =
         [
-            "discounted_price", "discountedPrice", "selling_price", "sellingPrice",
-            "current_price", "currentPrice", "sale_price", "salePrice",
-            "offer_price", "offerPrice", "final_price", "finalPrice",
-            "discounted", "price"
+            "price", "sale_price", "discounted_price", "selling_price",
+            "current_price", "offer_price", "final_price", "list_price"
         ];
 
-        if (element.ValueKind == JsonValueKind.Object)
+        foreach (var key in priorityKeys)
         {
-            // 1. Check priority price keys at this level
-            foreach (var key in priorityKeys)
+            if (!element.TryGetProperty(key, out var prop)) continue;
+
+            // Case 1: Direct number or string
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDecimal(out var num) && num > 0)
+                return num;
+
+            if (prop.ValueKind == JsonValueKind.String)
             {
-                foreach (var prop in element.EnumerateObject())
+                var parsed = ParsePrice(prop.GetString());
+                if (parsed is > 0) return parsed;
+            }
+
+            // Case 2: Nested object like { "amount": "1999", "currency": "INR", "display": "1999" }
+            if (prop.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var subKey in new[] { "amount", "value", "display" })
                 {
-                    if (!prop.Name.Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!prop.TryGetProperty(subKey, out var subProp)) continue;
 
-                    if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDecimal(out var num) && num > 0)
-                        return num;
+                    if (subProp.ValueKind == JsonValueKind.Number && subProp.TryGetDecimal(out var subNum) && subNum > 0)
+                        return subNum;
 
-                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    if (subProp.ValueKind == JsonValueKind.String)
                     {
-                        var parsed = ParsePrice(prop.Value.GetString());
+                        var parsed = ParsePrice(subProp.GetString());
                         if (parsed is > 0) return parsed;
                     }
                 }
-            }
-
-            // 2. Recursively search nested objects (e.g., data, result, product, pricing, offers)
-            foreach (var prop in element.EnumerateObject())
-            {
-                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
-                {
-                    var nested = FindPriceInJsonElement(prop.Value);
-                    if (nested is > 0) return nested;
-                }
-            }
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in element.EnumerateArray())
-            {
-                var nested = FindPriceInJsonElement(item);
-                if (nested is > 0) return nested;
             }
         }
 
